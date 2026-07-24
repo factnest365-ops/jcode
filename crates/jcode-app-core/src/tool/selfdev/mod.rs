@@ -735,7 +735,23 @@ impl SelfDevTool {
             }
         }
 
-        build::get_repo_dir()
+        if let Some(dir) = build::get_repo_dir() {
+            return Some(dir);
+        }
+
+        // Fallback: check the well-known self-dev clone directory.
+        // This covers the common case where jcode is installed from a release
+        // binary (so CARGO_MANIFEST_DIR and current_exe parents don't point
+        // into the source tree) and the session working directory is outside
+        // the repo (so ancestor search fails).
+        if let Ok(jcode_home) = storage::jcode_dir() {
+            let candidate = jcode_home.join("source").join("jcode");
+            if build::is_jcode_repo(&candidate) {
+                return Some(candidate);
+            }
+        }
+
+        None
     }
 
     fn launch_binary() -> Result<std::path::PathBuf> {
