@@ -1,4 +1,5 @@
 use super::*;
+use super::stream_rules::StreamRuleEngine;
 
 /// Largest byte index `<= index` that is a UTF-8 char boundary in `text`.
 /// Equivalent to the unstable `str::floor_char_boundary`, reimplemented so the
@@ -95,6 +96,13 @@ impl Agent {
         let trace = trace_enabled();
         let mut context_limit_retries = 0u32;
         let mut incomplete_continuations = 0u32;
+
+        let mut stream_rule_engine = StreamRuleEngine::load(
+            self.session
+                .working_dir
+                .as_deref()
+                .map(std::path::Path::new),
+        );
 
         loop {
             let repaired = self.repair_missing_tool_outputs();
@@ -351,6 +359,7 @@ impl Agent {
                 std::collections::HashMap::new();
 
             let mut retry_after_compaction = false;
+            let mut retry_after_stream_rule = false;
             let mut keepalive = stream_keepalive_ticker();
             loop {
                 let next_event = std::pin::pin!(stream.next());
@@ -512,6 +521,28 @@ impl Agent {
                             });
                         }
                         text_content.push_str(&text);
+
+                        // Check stream rules against accumulated output.
+                        // If a rule matches, inject a system reminder, clear the
+                        // client's displayed text, and retry the turn.
+                        if let Some(rule) = stream_rule_engine.check(&text_content) {
+                            self.current_turn_system_reminder = Some(rule.inject);
+                            // Send empty text replacement to clear the buffered text
+                            // the client has already rendered from prior deltas.
+                            let _ = event_tx
+                                .send(ServerEvent::TextReplace { text: String::new() });
+                            text_content.clear();
+                            if inline_output_tap {
+                                self.inline_tail.clear_live();
+                            }
+                            logging::info(&format!(
+                                "Stream rule '{}' matched - injecting system reminder and retrying",
+                                rule.name,
+                            ));
+                            retry_after_stream_rule = true;
+                            break;
+                        }
+
                         if inline_output_tap {
                             self.inline_tail.set_live(&text_content);
                             if inline_tap_last.elapsed() >= std::time::Duration::from_millis(200) {
@@ -904,6 +935,18 @@ impl Agent {
                         return Err(StreamError::new(message, retry_after_secs).into());
                     }
                 }
+            }
+
+            if retry_after_stream_rule {
+                log_agent_provider_stream_lifecycle(
+                    logging::LogLevel::Info,
+                    self,
+                    "retry_after_stream_rule",
+                    api_start,
+                    vec![("mode", "mpsc".to_string())],
+                );
+                stream_rule_engine.reset_turn();
+                continue;
             }
 
             if retry_after_compaction {

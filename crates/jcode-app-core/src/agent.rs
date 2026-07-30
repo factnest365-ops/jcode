@@ -9,6 +9,7 @@ mod prompting;
 mod provider;
 mod response_recovery;
 mod status;
+mod stream_rules;
 mod streaming;
 mod tools;
 mod turn_execution;

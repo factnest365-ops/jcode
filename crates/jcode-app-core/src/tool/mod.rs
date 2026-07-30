@@ -1,11 +1,13 @@
 mod agentgrep;
 pub mod ambient;
 mod apply_patch;
+mod lsp;
 mod bash;
 mod batch;
 mod bg;
 mod browser;
 mod communicate;
+mod eval;
 #[cfg(target_os = "macos")]
 mod computer;
 mod conversation_search;
@@ -14,6 +16,7 @@ mod discover;
 mod edit;
 mod gmail;
 mod goal;
+mod hashedit;
 mod invalid;
 mod ls;
 pub mod mcp;
@@ -230,6 +233,13 @@ impl Registry {
                 goal::InitiativeTool::new,
             );
             Self::insert_tool_timed(&mut m, &mut timings, "gmail", gmail::GmailTool::new);
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "hashedit",
+                hashedit::HashEditTool::new,
+            );
+            Self::insert_tool_timed(&mut m, &mut timings, "lsp", lsp::LspTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "schedule", ambient::ScheduleTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "selfdev", selfdev::SelfDevTool::new);
             let nonzero: Vec<String> = timings
@@ -281,6 +291,11 @@ impl Registry {
             &mut tools_map,
             "batch",
             batch::BatchTool::new(registry.clone()),
+        );
+        Self::insert_tool(
+            &mut tools_map,
+            "eval",
+            eval::EvalTool::new(registry.clone()),
         );
         Self::insert_tool(
             &mut tools_map,

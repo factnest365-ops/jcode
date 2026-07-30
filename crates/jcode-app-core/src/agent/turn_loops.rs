@@ -25,6 +25,13 @@ impl Agent {
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
 
+        let mut stream_rule_engine = super::stream_rules::StreamRuleEngine::load(
+            self.session
+                .working_dir
+                .as_deref()
+                .map(std::path::Path::new),
+        );
+
         loop {
             let repaired = self.repair_missing_tool_outputs();
             if repaired > 0 {
@@ -184,6 +191,7 @@ impl Agent {
             let mut openai_native_compaction: Option<(String, usize)> = None;
 
             let mut retry_after_compaction = false;
+            let mut retry_after_stream_rule = false;
             while let Some(event) = stream.next().await {
                 let event = match event {
                     Ok(event) => event,
@@ -263,6 +271,18 @@ impl Agent {
                             io::stdout().flush()?;
                         }
                         text_content.push_str(&text);
+
+                        // Check stream rules against accumulated output.
+                        if let Some(rule) = stream_rule_engine.check(&text_content) {
+                            self.current_turn_system_reminder = Some(rule.inject);
+                            text_content.clear();
+                            logging::info(&format!(
+                                "Stream rule '{}' matched - injecting system reminder and retrying",
+                                rule.name,
+                            ));
+                            retry_after_stream_rule = true;
+                            break;
+                        }
                     }
                     StreamEvent::ToolUseStart { id, name } => {
                         if trace {
@@ -622,6 +642,18 @@ impl Agent {
                         return Err(StreamError::new(message, retry_after_secs).into());
                     }
                 }
+            }
+
+            if retry_after_stream_rule {
+                log_agent_provider_stream_lifecycle(
+                    logging::LogLevel::Info,
+                    self,
+                    "retry_after_stream_rule",
+                    api_start,
+                    vec![("mode", "blocking".to_string())],
+                );
+                stream_rule_engine.reset_turn();
+                continue;
             }
 
             if retry_after_compaction {
