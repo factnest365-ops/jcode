@@ -86,6 +86,12 @@ struct MemoryInput {
     /// For recall action: retrieval mode
     #[serde(default)]
     mode: Option<String>,
+    /// For polyphonic_search action: multiple query angles (2-5)
+    #[serde(default)]
+    queries: Option<Vec<String>>,
+    /// For polyphonic_search action: per-query candidate limit (default: 5)
+    #[serde(default)]
+    per_query_limit: Option<usize>,
 }
 
 #[async_trait]
@@ -105,7 +111,7 @@ impl Tool for MemoryTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["remember", "recall", "search", "list", "forget", "tag", "link", "related"],
+                    "enum": ["remember", "recall", "search", "polyphonic_search", "list", "forget", "tag", "link", "related"],
                     "description": "Action."
                 },
                 "content": { "type": "string" },
@@ -114,12 +120,18 @@ impl Tool for MemoryTool {
                     "enum": ["fact", "preference", "entity", "correction"]
                 },
                 "query": { "type": "string" },
+                "queries": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "For polyphonic_search: 2-5 query angles to search in parallel."
+                },
                 "id": { "type": "string" },
                 "tags": { "type": "array", "items": { "type": "string" } },
                 "scope": { "type": "string", "enum": ["project", "global", "all"] },
                 "from_id": { "type": "string" },
                 "to_id": { "type": "string" },
-                "limit": { "type": "integer", "description": "Max results." }
+                "limit": { "type": "integer", "description": "Max results." },
+                "per_query_limit": { "type": "integer", "description": "For polyphonic_search: per-query candidate limit." }
             },
             "required": ["action"]
         })
@@ -308,6 +320,90 @@ impl Tool for MemoryTool {
                     Ok(ToolOutput::new(out))
                 }
             }
+            "polyphonic_search" => {
+                let queries = input.queries.clone().ok_or_else(|| {
+                    anyhow::anyhow!("queries required: provide 2-5 query angles")
+                })?;
+                if queries.len() < 2 {
+                    return Err(anyhow::anyhow!(
+                        "polyphonic_search needs at least 2 query angles; got {}",
+                        queries.len()
+                    ));
+                }
+                if queries.len() > 5 {
+                    return Err(anyhow::anyhow!(
+                        "polyphonic_search supports at most 5 query angles; got {}",
+                        queries.len()
+                    ));
+                }
+                let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
+                let per_query = input.per_query_limit.unwrap_or(5).max(1);
+                let total_limit = input.limit.unwrap_or(10).max(1);
+                memory::set_state(MemoryState::ToolAction {
+                    action: "polyphonic_search".into(),
+                    detail: format!("{} queries", queries.len()),
+                });
+
+                // Run every query through the existing search and aggregate by
+                // memory id, counting how many angles matched each memory.
+                let mut matches: std::collections::HashMap<String, (usize, MemoryEntry)> =
+                    std::collections::HashMap::new();
+                for q in &queries {
+                    let results = manager.search_scoped(q, scope)?;
+                    for entry in results.into_iter().take(per_query) {
+                        matches
+                            .entry(entry.id.clone())
+                            .and_modify(|(count, _)| *count += 1)
+                            .or_insert((1, entry));
+                    }
+                }
+
+                memory::add_event(MemoryEventKind::ToolRecalled {
+                    query: format!("poly:{}", queries.join("|")),
+                    count: matches.len(),
+                });
+                memory::set_state(MemoryState::Idle);
+
+                if matches.is_empty() {
+                    return Ok(ToolOutput::new(format!(
+                        "No memories matched any of the {} query angles: {}",
+                        queries.len(),
+                        queries.join(", ")
+                    )));
+                }
+
+                // Rank: memories matched by more queries first, then by
+                // recency/strength score.
+                let mut ranked: Vec<(usize, &MemoryEntry)> = matches
+                    .values()
+                    .map(|(count, entry)| (*count, entry))
+                    .collect();
+                ranked.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| {
+                            jcode_base::memory_types::memory_score(b.1)
+                                .partial_cmp(&jcode_base::memory_types::memory_score(a.1))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                });
+
+                let mut out = format!(
+                    "Polyphonic search across {} angles found {} unique memories (top {}):\n\n",
+                    queries.len(),
+                    matches.len(),
+                    ranked.len().min(total_limit)
+                );
+                for (hits, entry) in ranked.iter().take(total_limit) {
+                    out.push_str(&format!(
+                        "- [{} hits] [{}] {}\n  id: {}\n\n",
+                        hits,
+                        entry.category,
+                        truncate_for_widget(&entry.content, 200),
+                        entry.id
+                    ));
+                }
+                Ok(ToolOutput::new(out))
+            }
             "list" => {
                 let scope = Self::parse_scope(input.scope.as_deref(), MemoryScope::All)?;
                 memory::set_state(MemoryState::ToolAction {
@@ -478,9 +574,75 @@ mod tests {
         assert!(props.contains_key("from_id"));
         assert!(props.contains_key("to_id"));
         assert!(props.contains_key("limit"));
+        assert!(props.contains_key("queries"));
+        assert!(props.contains_key("per_query_limit"));
         assert!(!props.contains_key("weight"));
         assert!(!props.contains_key("depth"));
         assert!(!props.contains_key("mode"));
+    }
+
+    #[tokio::test]
+    async fn polyphonic_search_ranks_multi_angle_hits() {
+        let _guard = crate::storage::lock_test_env();
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let prev_home = std::env::var_os("JCODE_HOME");
+        crate::env::set_var("JCODE_HOME", home.path());
+        let ctx = test_ctx(Some(project.path().to_path_buf()));
+
+        let tool = MemoryTool::new();
+        // Memory A matches both query angles; memory B matches only one.
+        // Contents must stay semantically distinct or embedding dedup merges them.
+        for content in [
+            "deploy pipeline triggers on push main",
+            "weekly meeting notes: push main after code review",
+        ] {
+            let out = tool
+                .execute(
+                    json!({
+                        "action": "remember",
+                        "content": content,
+                        "scope": "project",
+                    }),
+                    ctx.clone(),
+                )
+                .await
+                .expect("remember should succeed");
+            assert!(out.output.contains(&content[..20]));
+        }
+
+        let search = tool
+            .execute(
+                json!({
+                    "action": "polyphonic_search",
+                    "queries": ["deploy pipeline", "push main"],
+                    "scope": "project",
+                }),
+                ctx.clone(),
+            )
+            .await
+            .expect("polyphonic_search should succeed");
+
+        let body = search.output;
+        assert!(
+            body.contains("deploy pipeline"),
+            "polyphonic search must surface the multi-angle memory, got: {body}"
+        );
+        // The multi-angle hit must rank above the single-angle hit.
+        let multi_idx = body.find("deploy pipeline").expect("multi-angle present");
+        let single_idx = body
+            .find("weekly meeting notes")
+            .expect("single-angle present");
+        assert!(
+            multi_idx < single_idx,
+            "multi-angle memory must rank first, got: {body}"
+        );
+
+        if let Some(prev_home) = prev_home {
+            crate::env::set_var("JCODE_HOME", prev_home);
+        } else {
+            crate::env::remove_var("JCODE_HOME");
+        }
     }
 
     fn test_ctx(working_dir: Option<std::path::PathBuf>) -> ToolContext {
