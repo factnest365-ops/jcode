@@ -943,3 +943,87 @@ async fn test_ast_symbols_definition_and_body_through_registry() {
         crate::env::remove_var("JCODE_HOME");
     }
 }
+
+#[tokio::test]
+async fn test_github_tool_offline_paths_through_registry() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", temp.path());
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    assert!(
+        registry.tool_names().await.iter().any(|n| n == "github"),
+        "registry exposes the github tool"
+    );
+
+    let ctx = ToolContext {
+        session_id: "test-github-registry".to_string(),
+        message_id: "test".to_string(),
+        tool_call_id: "test".to_string(),
+        working_dir: Some(temp.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    // No git remote -> repo inference fails with a helpful error, no gh call.
+    let err = registry
+        .execute(
+            "github",
+            serde_json::json!({"action": "list_issues"}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("inference fails without a remote");
+    assert!(
+        err.to_string().contains("owner and repo explicitly"),
+        "error suggests passing owner/repo: {err}"
+    );
+
+    // With a remote, repo resolves; format then fails on the missing id before any gh call.
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(temp.path())
+        .output()
+        .expect("git init");
+    assert!(git.status.success());
+    std::process::Command::new("git")
+        .args(["remote", "add", "origin", "git@github.com:acme/widget.git"])
+        .current_dir(temp.path())
+        .output()
+        .expect("git remote add");
+    let err = registry
+        .execute(
+            "github",
+            serde_json::json!({"action": "format"}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("format requires an id");
+    assert!(
+        err.to_string().contains("requires an 'id'"),
+        "error mentions missing id: {err}"
+    );
+
+    // Unknown actions are rejected before touching gh.
+    let err = registry
+        .execute(
+            "github",
+            serde_json::json!({"action": "nope"}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("unknown action rejected");
+    assert!(
+        err.to_string().contains("unknown github action"),
+        "error mentions unknown action: {err}"
+    );
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}

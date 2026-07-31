@@ -18,6 +18,7 @@ mod debug_socket;
 mod discover;
 mod edit;
 mod gmail;
+mod github;
 mod goal;
 mod hashedit;
 mod hashline;
@@ -314,6 +315,11 @@ impl Registry {
             &mut tools_map,
             "ast",
             ast::AstTool::new(),
+        );
+        Self::insert_tool(
+            &mut tools_map,
+            "github",
+            github::GithubTool::new(),
         );
         Self::insert_tool(
             &mut tools_map,
