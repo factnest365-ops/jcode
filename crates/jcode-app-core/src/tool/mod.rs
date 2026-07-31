@@ -18,6 +18,7 @@ mod edit;
 mod gmail;
 mod goal;
 mod hashedit;
+mod hashline;
 mod invalid;
 mod ls;
 pub mod mcp;
@@ -239,6 +240,18 @@ impl Registry {
                 &mut timings,
                 "hashedit",
                 hashedit::HashEditTool::new,
+            );
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "hashline_read",
+                hashline::read::HashlineReadTool::new,
+            );
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "hashline_replace",
+                hashline::replace::HashlineReplaceTool::new,
             );
             Self::insert_tool_timed(&mut m, &mut timings, "lsp", lsp::LspTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "schedule", ambient::ScheduleTool::new);

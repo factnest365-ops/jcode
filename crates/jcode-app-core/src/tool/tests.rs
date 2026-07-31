@@ -716,3 +716,82 @@ async fn gemini_build_tools_from_registry_definitions_omits_const_keywords() {
         "const"
     ));
 }
+
+#[tokio::test]
+async fn test_hashline_tools_read_and_replace_through_registry() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", temp.path());
+
+    let file = temp.path().join("registry_sample.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\n").expect("write file");
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    let names = registry.tool_names().await;
+    assert!(names.iter().any(|n| n == "hashline_read"));
+    assert!(names.iter().any(|n| n == "hashline_replace"));
+
+    let ctx = ToolContext {
+        session_id: "test-hashline-registry".to_string(),
+        message_id: "test".to_string(),
+        tool_call_id: "test".to_string(),
+        working_dir: Some(temp.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    let read_output = registry
+        .execute(
+            "hashline_read",
+            serde_json::json!({"file_path": "registry_sample.txt"}),
+            ctx.clone(),
+        )
+        .await
+        .expect("read through registry");
+    let read_lines: Vec<&str> = read_output.output.lines().collect();
+    assert_eq!(read_lines.len(), 3);
+    for line in &read_lines {
+        assert!(crate::tool::hashline::is_valid_anchor(&line[..3]));
+        assert_eq!(line.chars().nth(3), Some('│'));
+    }
+    let beta_hash = &read_lines[1][..3];
+
+    registry
+        .execute(
+            "hashline_replace",
+            serde_json::json!({
+                "path": "registry_sample.txt",
+                "hash_range_inclusive": [beta_hash, beta_hash],
+                "content_lines": ["BETA"]
+            }),
+            ctx.clone(),
+        )
+        .await
+        .expect("replace through registry");
+
+    let content = std::fs::read_to_string(&file).expect("read back");
+    assert_eq!(content, "alpha\nBETA\ngamma\n");
+
+    // Anchors of untouched lines survive the registered edit.
+    let reread = registry
+        .execute(
+            "hashline_read",
+            serde_json::json!({"file_path": "registry_sample.txt"}),
+            ctx,
+        )
+        .await
+        .expect("reread through registry");
+    let reread_lines: Vec<&str> = reread.output.lines().collect();
+    assert_eq!(reread_lines[0][..3], read_lines[0][..3]);
+    assert_eq!(reread_lines[2][..3], read_lines[2][..3]);
+    assert_ne!(&reread_lines[1][..3], beta_hash);
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}
