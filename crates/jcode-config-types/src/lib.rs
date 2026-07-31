@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub mod keybindings;
 pub use keybindings::{
@@ -585,6 +586,65 @@ pub struct AgentsConfig {
     /// Env override: `JCODE_SWARM_MAX_CONCURRENT_AGENTS`.
     #[serde(default = "default_swarm_max_concurrent_agents")]
     pub swarm_max_concurrent_agents: usize,
+
+    /// Per-role model routing (OMP "model routing" equivalent).
+    ///
+    /// Lets different phases of agent work use different models:
+    /// `default`, `reviewer`/`advisor`, `fast`/`smol`, `plan`, and `searcher`.
+    /// Falls back through the chain to the session's active model when a role
+    /// is unset.
+    #[serde(default)]
+    pub models: ModelRoutingConfig,
+}
+
+/// Per-role model selection. All fields optional; resolution falls back
+/// through `fast` -> `default` -> session model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelRoutingConfig {
+    /// Baseline model for execution. Unset = session model.
+    pub default: Option<String>,
+    /// Reviewer/advisor model (used by the `advisor` tool and autoreview).
+    /// Typically a stronger or independent model.
+    pub reviewer: Option<String>,
+    /// Cheap/fast model for high-volume low-stakes calls (summaries, titles).
+    pub fast: Option<String>,
+    /// Planning model for plan-mode reasoning.
+    pub plan: Option<String>,
+    /// Search/reference model for web and memory lookups.
+    pub searcher: Option<String>,
+    /// Per-tool model overrides, keyed by tool name (e.g. `memory`).
+    #[serde(default)]
+    pub tool_overrides: BTreeMap<String, String>,
+}
+
+impl ModelRoutingConfig {
+    /// Resolve the model for a role, falling back to `default` then None.
+    pub fn for_role(&self, role: &str) -> Option<&str> {
+        match role {
+            "reviewer" | "advisor" => self
+                .reviewer
+                .as_deref()
+                .or(self.default.as_deref()),
+            "fast" | "smol" => self.fast.as_deref().or(self.default.as_deref()),
+            "plan" => self.plan.as_deref().or(self.default.as_deref()),
+            "searcher" | "search" => self
+                .searcher
+                .as_deref()
+                .or(self.default.as_deref()),
+            "default" | "executor" | "main" => self.default.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Resolve the model for a tool call, honoring tool-level overrides first.
+    pub fn for_tool(&self, tool_name: &str) -> Option<&str> {
+        self.tool_overrides
+            .get(tool_name)
+            .map(String::as_str)
+            .or(self.fast.as_deref())
+            .or(self.default.as_deref())
+    }
 }
 
 fn default_swarm_max_concurrent_agents() -> usize {
@@ -628,6 +688,7 @@ impl Default for AgentsConfig {
             memory_embedding_base_url: None,
             memory_embedding_dim: None,
             swarm_max_concurrent_agents: default_swarm_max_concurrent_agents(),
+            models: ModelRoutingConfig::default(),
         }
     }
 }

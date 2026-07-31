@@ -1,4 +1,5 @@
 mod agentgrep;
+mod advisor;
 pub mod ambient;
 mod apply_patch;
 mod lsp;
@@ -242,6 +243,13 @@ impl Registry {
             Self::insert_tool_timed(&mut m, &mut timings, "lsp", lsp::LspTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "schedule", ambient::ScheduleTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "selfdev", selfdev::SelfDevTool::new);
+            // Advisor (OMP rpiv-advisor equivalent): registered when a
+            // reviewer model is configured under [agents.models]. The tool
+            // itself degrades gracefully (helpful message) when the LLM
+            // backend is unreachable at call time.
+            if jcode_base::model_router::model_router().has_reviewer() {
+                Self::insert_tool_timed(&mut m, &mut timings, "advisor", advisor::AdvisorTool::new);
+            }
             let nonzero: Vec<String> = timings
                 .iter()
                 .filter(|(_, ms)| *ms > 0)

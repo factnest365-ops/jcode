@@ -57,6 +57,7 @@ pub mod memory_rerank;
 pub mod memory_types;
 pub mod message;
 pub mod model_pricing;
+pub mod model_router;
 pub mod plan;
 pub mod platform;
 pub mod power_inhibit;
