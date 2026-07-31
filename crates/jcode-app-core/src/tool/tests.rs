@@ -871,3 +871,75 @@ async fn test_ask_user_question_through_registry() {
     assert!(output.output.contains("\"answer\":\"Kebab case\""));
     assert!(output.output.contains("\"kind\":\"option\""));
 }
+
+#[tokio::test]
+async fn test_ast_symbols_definition_and_body_through_registry() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", temp.path());
+
+    let src = temp.path().join("sample.py");
+    std::fs::write(
+        &src,
+        "def greet(name):\n    return f\"hi {name}\"\n\nclass App:\n    def run(self):\n        pass\n",
+    )
+    .expect("write file");
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    let names = registry.tool_names().await;
+    assert!(names.iter().any(|n| n == "ast"));
+
+    let ctx = ToolContext {
+        session_id: "test-ast-registry".to_string(),
+        message_id: "test".to_string(),
+        tool_call_id: "test".to_string(),
+        working_dir: Some(temp.path().to_path_buf()),
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+
+    // symbols mode lists kinds, names, and line spans.
+    let symbols = registry
+        .execute(
+            "ast",
+            serde_json::json!({"mode": "symbols", "path": "sample.py"}),
+            ctx.clone(),
+        )
+        .await
+        .expect("symbols through registry");
+    assert!(symbols.output.contains("function greet 1-2"));
+    assert!(symbols.output.contains("class App 4-6"));
+    assert!(symbols.output.contains("method run 5-6"));
+
+    // definition mode resolves a name to a file:line.
+    let def = registry
+        .execute(
+            "ast",
+            serde_json::json!({"mode": "definition", "path": "sample.py", "name": "greet"}),
+            ctx.clone(),
+        )
+        .await
+        .expect("definition through registry");
+    assert!(def.output.contains("sample.py:1"));
+
+    // body mode extracts the full source of the symbol.
+    let body = registry
+        .execute(
+            "ast",
+            serde_json::json!({"mode": "body", "path": "sample.py", "name": "greet"}),
+            ctx.clone(),
+        )
+        .await
+        .expect("body through registry");
+    assert!(body.output.contains("def greet(name):"));
+    assert!(body.output.contains("return f\"hi {name}\""));
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}
