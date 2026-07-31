@@ -360,6 +360,7 @@ impl Agent {
 
             let mut retry_after_compaction = false;
             let mut retry_after_stream_rule = false;
+            let mut stream_stop_message: Option<String> = None;
             let mut keepalive = stream_keepalive_ticker();
             loop {
                 let next_event = std::pin::pin!(stream.next());
@@ -523,24 +524,61 @@ impl Agent {
                         text_content.push_str(&text);
 
                         // Check stream rules against accumulated output.
-                        // If a rule matches, inject a system reminder, clear the
-                        // client's displayed text, and retry the turn.
+                        // Rules can inject a system reminder and retry
+                        // (Inject), rewrite the buffered output in place
+                        // (Replace), or halt the turn (Stop).
                         if let Some(rule) = stream_rule_engine.check(&text_content) {
-                            self.current_turn_system_reminder = Some(rule.inject);
-                            // Send empty text replacement to clear the buffered text
-                            // the client has already rendered from prior deltas.
-                            let _ = event_tx
-                                .send(ServerEvent::TextReplace { text: String::new() });
-                            text_content.clear();
-                            if inline_output_tap {
-                                self.inline_tail.clear_live();
+                            match rule.action {
+                                super::stream_rules::RuleAction::Inject => {
+                                    self.current_turn_system_reminder = Some(rule.message);
+                                    // Send empty text replacement to clear the buffered text
+                                    // the client has already rendered from prior deltas.
+                                    let _ = event_tx
+                                        .send(ServerEvent::TextReplace { text: String::new() });
+                                    text_content.clear();
+                                    if inline_output_tap {
+                                        self.inline_tail.clear_live();
+                                    }
+                                    logging::info(&format!(
+                                        "Stream rule '{}' matched - injecting system reminder and retrying",
+                                        rule.name,
+                                    ));
+                                    retry_after_stream_rule = true;
+                                    break;
+                                }
+                                super::stream_rules::RuleAction::Replace => {
+                                    // Rewrite the buffered output and push the
+                                    // corrected text to the client, then keep
+                                    // streaming without a retry.
+                                    if let Some(replacement) = rule.replacement {
+                                        let _ = event_tx.send(ServerEvent::TextReplace {
+                                            text: replacement.clone(),
+                                        });
+                                        text_content = replacement;
+                                        if inline_output_tap {
+                                            self.inline_tail.set_live(&text_content);
+                                        }
+                                    }
+                                    logging::info(&format!(
+                                        "Stream rule '{}' replaced buffered output",
+                                        rule.name,
+                                    ));
+                                }
+                                super::stream_rules::RuleAction::Stop => {
+                                    let _ = event_tx
+                                        .send(ServerEvent::TextReplace { text: String::new() });
+                                    text_content.clear();
+                                    if inline_output_tap {
+                                        self.inline_tail.clear_live();
+                                    }
+                                    logging::info(&format!(
+                                        "Stream rule '{}' stopped the turn",
+                                        rule.name,
+                                    ));
+                                    stream_stop_message = Some(rule.message);
+                                    break;
+                                }
                             }
-                            logging::info(&format!(
-                                "Stream rule '{}' matched - injecting system reminder and retrying",
-                                rule.name,
-                            ));
-                            retry_after_stream_rule = true;
-                            break;
                         }
 
                         if inline_output_tap {
@@ -935,6 +973,11 @@ impl Agent {
                         return Err(StreamError::new(message, retry_after_secs).into());
                     }
                 }
+            }
+
+            if let Some(message) = stream_stop_message.take() {
+                logging::info("Stream rule stopped the turn");
+                return Err(StreamError::new(message, None).into());
             }
 
             if retry_after_stream_rule {

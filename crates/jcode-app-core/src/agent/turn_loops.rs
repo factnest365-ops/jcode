@@ -192,6 +192,7 @@ impl Agent {
 
             let mut retry_after_compaction = false;
             let mut retry_after_stream_rule = false;
+            let mut stream_stop_message: Option<String> = None;
             while let Some(event) = stream.next().await {
                 let event = match event {
                     Ok(event) => event,
@@ -274,14 +275,40 @@ impl Agent {
 
                         // Check stream rules against accumulated output.
                         if let Some(rule) = stream_rule_engine.check(&text_content) {
-                            self.current_turn_system_reminder = Some(rule.inject);
-                            text_content.clear();
-                            logging::info(&format!(
-                                "Stream rule '{}' matched - injecting system reminder and retrying",
-                                rule.name,
-                            ));
-                            retry_after_stream_rule = true;
-                            break;
+                            match rule.action {
+                                super::stream_rules::RuleAction::Inject => {
+                                    self.current_turn_system_reminder = Some(rule.message);
+                                    text_content.clear();
+                                    logging::info(&format!(
+                                        "Stream rule '{}' matched - injecting system reminder and retrying",
+                                        rule.name,
+                                    ));
+                                    retry_after_stream_rule = true;
+                                    break;
+                                }
+                                super::stream_rules::RuleAction::Replace => {
+                                    if let Some(replacement) = rule.replacement {
+                                        text_content = replacement;
+                                        if print_output {
+                                            print!("{}", text_content);
+                                            io::stdout().flush()?;
+                                        }
+                                    }
+                                    logging::info(&format!(
+                                        "Stream rule '{}' replaced buffered output",
+                                        rule.name,
+                                    ));
+                                }
+                                super::stream_rules::RuleAction::Stop => {
+                                    text_content.clear();
+                                    logging::info(&format!(
+                                        "Stream rule '{}' stopped the turn",
+                                        rule.name,
+                                    ));
+                                    stream_stop_message = Some(rule.message);
+                                    break;
+                                }
+                            }
                         }
                     }
                     StreamEvent::ToolUseStart { id, name } => {
@@ -642,6 +669,11 @@ impl Agent {
                         return Err(StreamError::new(message, retry_after_secs).into());
                     }
                 }
+            }
+
+            if let Some(message) = stream_stop_message.take() {
+                logging::info("Stream rule stopped the turn");
+                return Err(StreamError::new(message, None).into());
             }
 
             if retry_after_stream_rule {
