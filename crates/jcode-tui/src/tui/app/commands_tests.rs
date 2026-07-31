@@ -148,3 +148,82 @@ fn model_not_found_is_fatal_model_endpoint_error() {
     let err = "chat request failed: 404 model_not_found: The model `gpt-foo` does not exist";
     assert!(is_fatal_model_endpoint_error(err));
 }
+
+#[test]
+fn session_snapshot_writes_and_lists_round_trip() {
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().expect("home");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", home.path());
+
+    let session_id = "snaptest-123";
+    let (path, bytes) = super::write_session_snapshot_payload(session_id, &serde_json::json!({
+        "id": session_id,
+        "messages": ["hello", "world"],
+    }))
+    .expect("snapshot write should succeed");
+
+    assert!(bytes > 0);
+    assert!(path.exists());
+    let name = path
+        .file_name()
+        .expect("snapshot has a file name")
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        name.starts_with(&format!("{}-", session_id)),
+        "snapshot file must be prefixed with the session id, got: {name}"
+    );
+    assert!(name.ends_with(".json"));
+
+    let listed = super::list_session_snapshots_for(session_id)
+        .expect("list should succeed")
+        .expect("snapshot should be listed");
+    assert!(
+        listed.contains(&name),
+        "listing must include the snapshot we just wrote, got: {listed}"
+    );
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}
+
+#[test]
+fn session_snapshot_list_isolates_by_session_id() {
+    let _guard = crate::storage::lock_test_env();
+    let home = tempfile::tempdir().expect("home");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", home.path());
+
+    super::write_session_snapshot_payload("session-a", &serde_json::json!({"id": "session-a"}))
+        .expect("snapshot a");
+    super::write_session_snapshot_payload("session-b", &serde_json::json!({"id": "session-b"}))
+        .expect("snapshot b");
+
+    let listed_a = super::list_session_snapshots_for("session-a")
+        .expect("list a")
+        .expect("session-a has snapshots");
+    assert!(listed_a.contains("session-a-"));
+    assert!(
+        !listed_a.contains("session-b-"),
+        "listing for session-a must not include session-b snapshots, got: {listed_a}"
+    );
+
+    let listed_b = super::list_session_snapshots_for("session-b")
+        .expect("list b")
+        .expect("session-b has snapshots");
+    assert!(listed_b.contains("session-b-"));
+    assert!(
+        !listed_b.contains("session-a-"),
+        "listing for session-b must not include session-a snapshots, got: {listed_b}"
+    );
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}

@@ -2823,6 +2823,66 @@ fn handle_compact_notifications_command(app: &mut App, trimmed: &str) -> bool {
     true
 }
 
+/// Write a full point-in-time JSON export of the current session to
+/// `~/.jcode/snapshots/{session_id}-{timestamp}.json`. Returns the path and
+/// byte size. The live session keeps its own journaled history, so the
+/// snapshot is an explicit pre-compaction restore point the user can reload
+/// or diff later.
+fn write_session_snapshot(app: &App) -> Result<(std::path::PathBuf, u64), String> {
+    write_session_snapshot_payload(&app.session.id, &app.session)
+}
+
+fn write_session_snapshot_payload(
+    session_id: &str,
+    payload: &impl serde::Serialize,
+) -> Result<(std::path::PathBuf, u64), String> {
+    let jcode_dir = crate::storage::jcode_dir().map_err(|err| err.to_string())?;
+    let snap_dir = jcode_dir.join("snapshots");
+    std::fs::create_dir_all(&snap_dir).map_err(|err| err.to_string())?;
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let path = snap_dir.join(format!("{}-{}.json", session_id, timestamp));
+    let json = serde_json::to_string_pretty(payload).map_err(|err| err.to_string())?;
+    let bytes = json.len() as u64;
+    std::fs::write(&path, json).map_err(|err| err.to_string())?;
+    Ok((path, bytes))
+}
+
+/// List saved snapshots for the current session, newest first. Returns
+/// `Ok(None)` when the snapshots directory does not exist or has no matches.
+fn list_session_snapshots(app: &App) -> Result<Option<String>, String> {
+    list_session_snapshots_for(&app.session.id)
+}
+
+fn list_session_snapshots_for(session_id: &str) -> Result<Option<String>, String> {
+    let jcode_dir = crate::storage::jcode_dir().map_err(|err| err.to_string())?;
+    let snap_dir = jcode_dir.join("snapshots");
+    if !snap_dir.exists() {
+        return Ok(None);
+    }
+    let prefix = format!("{}-", session_id);
+    let mut snapshots: Vec<std::path::PathBuf> = std::fs::read_dir(&snap_dir)
+        .map_err(|err| err.to_string())?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".json"))
+        })
+        .collect();
+    if snapshots.is_empty() {
+        return Ok(None);
+    }
+    snapshots.sort();
+    snapshots.reverse();
+    let mut lines = String::new();
+    for path in snapshots {
+        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        lines.push_str(&format!("- {} ({} KB)\n", path.display(), size / 1024));
+    }
+    Ok(Some(lines))
+}
+
 fn handle_tool_call_details_command(app: &mut App, trimmed: &str) -> bool {
     if trimmed != "/tool-call-details" && !trimmed.starts_with("/tool-call-details ") {
         return false;
@@ -3220,7 +3280,96 @@ pub(super) fn handle_config_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
-    if trimmed == "/compact" {
+    if trimmed == "/snapshot" {
+        match write_session_snapshot(app) {
+            Ok((path, bytes)) => {
+                app.push_display_message(DisplayMessage {
+                    role: "system".to_string(),
+                    content: format!(
+                        "📸 Snapshot saved ({} KB):\n{}\n\nUse /snapcompact to snapshot and compact in one step.",
+                        bytes / 1024,
+                        path.display()
+                    ),
+                    tool_calls: vec![],
+                    duration_secs: None,
+                    title: None,
+                    tool_data: None,
+                });
+            }
+            Err(reason) => {
+                app.push_display_message(DisplayMessage {
+                    role: "system".to_string(),
+                    content: format!("⚠ Could not write snapshot: {}", reason),
+                    tool_calls: vec![],
+                    duration_secs: None,
+                    title: None,
+                    tool_data: None,
+                });
+            }
+        }
+        return true;
+    }
+
+    if trimmed == "/snapshots" || trimmed == "/snapshots list" {
+        match list_session_snapshots(app) {
+            Ok(Some(lines)) => {
+                app.push_display_message(DisplayMessage {
+                    role: "system".to_string(),
+                    content: format!("📸 Snapshots for this session:\n{}", lines),
+                    tool_calls: vec![],
+                    duration_secs: None,
+                    title: None,
+                    tool_data: None,
+                });
+            }
+            Ok(None) => {
+                app.push_display_message(DisplayMessage::system(
+                    "No snapshots yet. Use /snapshot or /snapcompact to create one.".to_string(),
+                ));
+            }
+            Err(reason) => {
+                app.push_display_message(DisplayMessage {
+                    role: "system".to_string(),
+                    content: format!("⚠ Could not list snapshots: {}", reason),
+                    tool_calls: vec![],
+                    duration_secs: None,
+                    title: None,
+                    tool_data: None,
+                });
+            }
+        }
+        return true;
+    }
+
+    if trimmed == "/compact" || trimmed == "/snapcompact" {
+        if trimmed == "/snapcompact" {
+            match write_session_snapshot(app) {
+                Ok((path, bytes)) => {
+                    app.push_display_message(DisplayMessage {
+                        role: "system".to_string(),
+                        content: format!(
+                            "📸 Snapshot saved ({} KB):\n{}\n\nStarting context compaction...",
+                            bytes / 1024,
+                            path.display()
+                        ),
+                        tool_calls: vec![],
+                        duration_secs: None,
+                        title: None,
+                        tool_data: None,
+                    });
+                }
+                Err(reason) => {
+                    app.push_display_message(DisplayMessage {
+                        role: "system".to_string(),
+                        content: format!("⚠ Could not write snapshot: {}\nCompaction will continue anyway.", reason),
+                        tool_calls: vec![],
+                        duration_secs: None,
+                        title: None,
+                        tool_data: None,
+                    });
+                }
+            }
+        }
         if !app.provider.supports_compaction() {
             app.push_display_message(DisplayMessage::system(
                 "Manual compaction is not available for this provider.".to_string(),

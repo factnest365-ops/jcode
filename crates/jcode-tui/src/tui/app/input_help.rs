@@ -10,6 +10,15 @@ impl App {
             "compact" => {
                 "/compact\nForce context compaction now.\nStarts background summarization and applies it automatically when ready.\n\n/compact mode\nShow current compaction mode for this session.\n\n/compact mode <reactive|proactive|semantic>\nChange compaction mode for this session."
             }
+            "snapcompact" => {
+                "/snapcompact\nWrite a full point-in-time snapshot of this session to ~/.jcode/snapshots/, then start context compaction.\nThe snapshot is a complete JSON export you can reload or diff later.\n\n/snapshot\nWrite the snapshot without compacting.\n\n/snapshots\nList saved snapshots for this session."
+            }
+            "snapshot" => {
+                "/snapshot\nWrite a full point-in-time snapshot of this session to ~/.jcode/snapshots/.\n\n/snapcompact\nSnapshot then compact.\n\n/snapshots\nList saved snapshots."
+            }
+            "snapshots" => {
+                "/snapshots\nList saved snapshots for this session, newest first.\n\n/snapshot\nWrite a new snapshot.\n\n/snapcompact\nWrite a snapshot and start compaction."
+            }
             "cache" => {
                 "/cache stats\nShow KV cache stats for this session: cache read/write totals, hit ratios, current baseline, and recent miss attributions.\n\n/cache\nToggle Anthropic cache TTL between 5 minutes and 1 hour.\n\n/cache 1h  or  /cache 5m\nSet Anthropic cache TTL explicitly."
             }
