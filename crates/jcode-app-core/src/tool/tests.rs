@@ -795,3 +795,79 @@ async fn test_hashline_tools_read_and_replace_through_registry() {
         crate::env::remove_var("JCODE_HOME");
     }
 }
+
+#[tokio::test]
+async fn test_ask_user_question_through_registry() {
+    let _guard = crate::storage::lock_test_env();
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    let names = registry.tool_names().await;
+    assert!(names.iter().any(|n| n == "ask_user_question"));
+
+    // With no interactive channel attached, the tool must not fail: it
+    // reports `no_ui` in details so the model can proceed on a best guess.
+    let ctx = ToolContext {
+        session_id: "test-ask-user".to_string(),
+        message_id: "test".to_string(),
+        tool_call_id: "test".to_string(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    let output = registry
+        .execute(
+            "ask_user_question",
+            serde_json::json!({
+                "questions": [{
+                    "question": "Which naming convention?",
+                    "options": [
+                        {"label": "Snake case", "description": "file_names"},
+                        {"label": "Kebab case", "description": "file-names"}
+                    ]
+                }]
+            }),
+            ctx,
+        )
+        .await
+        .expect("no_ui must not fail the tool");
+    assert!(output.output.contains("\"error\":\"no_ui\""));
+    assert!(output.output.contains("\"cancelled\":true"));
+
+    // With a channel attached, the answer flows back through the prompt.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StdinInputRequest>();
+    let ctx = ToolContext {
+        session_id: "test-ask-user".to_string(),
+        message_id: "test".to_string(),
+        tool_call_id: "test".to_string(),
+        working_dir: None,
+        stdin_request_tx: Some(tx),
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    let registry_clone = registry.clone();
+    let handle = tokio::spawn(async move {
+        registry_clone
+            .execute(
+                "ask_user_question",
+                serde_json::json!({
+                    "questions": [{
+                        "question": "Which naming convention?",
+                        "options": [
+                            {"label": "Snake case"},
+                            {"label": "Kebab case"}
+                        ]
+                    }]
+                }),
+                ctx,
+            )
+            .await
+            .expect("tool succeeds")
+    });
+    let request = rx.recv().await.expect("prompt sent");
+    assert!(request.prompt.contains("Which naming convention?"));
+    request.response_tx.send("2".to_string()).expect("reply");
+    let output = handle.await.expect("join");
+    assert!(output.output.contains("\"answer\":\"Kebab case\""));
+    assert!(output.output.contains("\"kind\":\"option\""));
+}

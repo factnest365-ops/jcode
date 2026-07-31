@@ -2,6 +2,7 @@ mod agentgrep;
 mod advisor;
 pub mod ambient;
 mod apply_patch;
+mod ask_user;
 mod lsp;
 mod bash;
 mod batch;
@@ -308,6 +309,11 @@ impl Registry {
 
         // Per-session tools that need provider/registry references
         let session_tools_start = std::time::Instant::now();
+        Self::insert_tool(
+            &mut tools_map,
+            "ask_user_question",
+            ask_user::AskUserQuestionTool::new(),
+        );
         Self::insert_tool(
             &mut tools_map,
             "batch",
