@@ -627,17 +627,17 @@ mod tests {
     use jcode_agent_runtime::InterruptSignal;
     use std::collections::HashMap;
     use std::ffi::OsString;
-    use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
     fn lock_env() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        // Must be the crate-wide test env lock: these tests mutate
+        // process-global env vars (JCODE_TEST_SESSION, JCODE_DEBUG_CONTROL)
+        // that other test modules also touch under
+        // `crate::storage::lock_test_env()`. A private mutex here would let
+        // this module clobber their env mid-test under parallel load.
+        crate::storage::lock_test_env()
     }
 
     struct EnvGuard {
@@ -705,21 +705,30 @@ mod tests {
         let agent = Arc::new(AsyncMutex::new(agent));
 
         let debug_jobs = Arc::new(RwLock::new(HashMap::new()));
-        let started = Instant::now();
-        let ack_task = tokio::spawn(async move {
-            loop {
+        // The RELOAD_SIGNAL/RELOAD_ACK channels are process-global and shared
+        // by every reload test in the crate. A one-shot ack would risk
+        // acknowledging a parallel test's signal (or a stale value retained by
+        // the watch channel) and exiting before ours arrives, leaving
+        // `do_reload`'s `wait_for_reload_ack` to time out. Mirror the server:
+        // keep acking every signal observed; `wait_for_reload_ack` matches by
+        // request id, so acking unrelated/stale signals is harmless.
+        let acker = tokio::spawn(async move {
+            if let Some(signal) = reload_rx.borrow_and_update().clone() {
+                crate::server::acknowledge_reload_signal(&signal);
+            }
+            while reload_rx.changed().await.is_ok() {
                 if let Some(signal) = reload_rx.borrow_and_update().clone() {
                     crate::server::acknowledge_reload_signal(&signal);
-                    return;
                 }
-                reload_rx
-                    .changed()
-                    .await
-                    .expect("reload signal channel should remain open");
             }
         });
+        // Both stages are individually bounded so a regression that hangs
+        // (or returns without emitting a signal) still fails fast. The bounds
+        // are deliberately generous: under parallel test load the process is
+        // CPU-contended, so a tight wall-clock bound flakes without catching
+        // anything the two timeouts don't already catch.
         let output = tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             execute_debug_command(
                 agent,
                 r#"tool:selfdev {"action":"reload"}"#,
@@ -731,19 +740,11 @@ mod tests {
         .await
         .expect("debug selfdev reload should not hang")
         .expect("debug selfdev reload should succeed");
-        // Bound the ack wait: the reload must have emitted a signal for the
-        // acker to observe. If a regression makes `do_reload` short-circuit
-        // before `send_reload_signal` (e.g. the old "No binary found" path),
-        // this would otherwise hang forever instead of failing the test.
-        tokio::time::timeout(Duration::from_secs(2), ack_task)
-            .await
-            .expect("reload signal was never emitted (ack task hung)")
-            .expect("reload ack task should complete");
+        // `do_reload` returning is itself the proof the reload signal was
+        // emitted and acked (its `wait_for_reload_ack` would have timed out
+        // otherwise). Stop the acker now that the reload completed.
+        acker.abort();
 
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "debug selfdev reload took too long"
-        );
         assert!(
             output.contains("Reload acknowledged") || output.contains("Server is restarting now"),
             "expected reload acknowledgement output, got: {}",

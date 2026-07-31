@@ -261,7 +261,10 @@ mod macos {
         pth_name: [u8; 64],
     }
 
-    const TH_STATE_WAITING: i32 = 2;
+    // mach/thread_status.h: TH_STATE_RUNNING=1, TH_STATE_STOPPED=2,
+    // TH_STATE_WAITING=3. A thread blocked on I/O (e.g. reading stdin) reports
+    // state 3; checking 2 would never match and stdin would appear idle.
+    const TH_STATE_WAITING: i32 = 3;
 
     pub fn check(pid: u32) -> StdinState {
         // Check if fd 0 (stdin) is a pipe or pty

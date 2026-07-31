@@ -780,6 +780,9 @@ fn legacy_snapshot_without_mode_defaults_to_light() {
     let _env = test_env(&dir);
 
     // Simulate a pre-deep-mode snapshot on disk: no `mode`, no `node_meta`.
+    // The timestamp must be recent: an ancient one would make this queued,
+    // unassigned plan look like an expired dormant plan and get pruned
+    // before the mode-defaulting behaviour is exercised.
     let legacy = serde_json::json!({
         "swarm_id": "swarm-legacy",
         "plan": {
@@ -792,7 +795,7 @@ fn legacy_snapshot_without_mode_defaults_to_light() {
             "version": 2,
             "participants": ["session-1"]
         },
-        "updated_at_unix_ms": 1u64
+        "updated_at_unix_ms": now_unix_ms()
     });
     std::fs::create_dir_all(state_dir()).expect("state dir");
     std::fs::write(
