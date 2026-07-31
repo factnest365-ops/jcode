@@ -1,6 +1,7 @@
 use super::{Tool, ToolContext, ToolOutput};
 use anyhow::Result;
 use async_trait::async_trait;
+use similar::{ChangeTag, TextDiff};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -11,11 +12,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
 use tokio::time::Duration;
+use url::Url;
 
 const LSP_TOOL_NAME: &str = "lsp";
 const LSP_TOOL_DESCRIPTION: &str = concat!(
     "Manage LSP servers and run code intelligence operations. ",
-    "Supports: diagnostics, goto (go-to-definition), hover, references, rename, symbols, code_action, restart. ",
+    "Supports: diagnostics, goto (go-to-definition), hover, references, rename, symbols, code_action, apply_fix, restart. ",
     "Languages: rust (rust-analyzer), python (pyright-langserver), typescript/javascript (typescript-language-server), go (gopls)."
 );
 const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,6 +43,10 @@ async fn write_lsp_msg(
 struct LspServerShared {
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>,
     next_id: AtomicU64,
+    /// Server capabilities from the initialize response (diagnosticProvider,
+    /// codeActionProvider, ...). Written once in start_server, read by
+    /// capability-aware diagnostics and code-action resolution.
+    capabilities: tokio::sync::RwLock<Value>,
 }
 
 impl LspServerShared {
@@ -48,14 +54,15 @@ impl LspServerShared {
         Arc::new(Self {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            capabilities: tokio::sync::RwLock::new(Value::Null),
         })
     }
 
     /// Register a pending response channel and return the request ID.
-    fn register_pending(&self) -> (u64, oneshot::Receiver<Result<Value>>) {
+    async fn register_pending(&self) -> (u64, oneshot::Receiver<Result<Value>>) {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
-        self.pending.blocking_lock().insert(id, tx);
+        self.pending.lock().await.insert(id, tx);
         (id, rx)
     }
 }
@@ -71,10 +78,18 @@ struct DiagnosticsInfo {
 // ── Server state ─────────────────────────────────────────────────
 
 struct LspServerState {
-    stdin: Mutex<tokio::process::ChildStdin>,
+    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
     shared: Arc<LspServerShared>,
     diagnostics_tx: broadcast::Sender<DiagnosticsInfo>,
     _guard: LspProcessGuard,
+}
+
+/// Cheap clones of a server's handles, taken from the map so commands do not
+/// hold the shared map lock across I/O.
+struct LspServerHandles {
+    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
+    shared: Arc<LspServerShared>,
+    diagnostics_tx: broadcast::Sender<DiagnosticsInfo>,
 }
 
 /// Kills the child process and signals the reader to stop on drop.
@@ -96,12 +111,16 @@ impl Drop for LspProcessGuard {
 
 /// Reads LSP frames (Content-Length framing) from stdout, routing
 /// responses to pending request channels and diagnostics to the
-/// broadcast channel.
+/// broadcast channel. Server-initiated requests (workspace/configuration,
+/// workspace/workspaceFolders, ...) are answered on stdin so servers do not
+/// stall waiting for a reply.
 fn spawn_reader(
     mut stdout: tokio::process::ChildStdout,
+    stdin: Arc<Mutex<tokio::process::ChildStdin>>,
     shared: Arc<LspServerShared>,
     diagnostics_tx: broadcast::Sender<DiagnosticsInfo>,
     mut abort_rx: watch::Receiver<bool>,
+    root_uri: String,
 ) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(&mut stdout);
@@ -163,15 +182,19 @@ fn spawn_reader(
                 }
             };
 
-            // Route the message
-            if let Some(id_val) = value.get("id") {
+            // Route the message. A message with both id and method is a
+            // server-initiated request; one with only id is a response.
+            let id = value.get("id").and_then(|v| v.as_u64());
+            let method = value.get("method").and_then(|v| v.as_str());
+            if id.is_some() && method.is_some() {
+                handle_server_request(&stdin, &value, &root_uri).await;
+            } else if let Some(id) = id {
                 // Response to a prior request
-                let id = id_val.as_u64().unwrap_or(0);
                 let mut pending = shared.pending.lock().await;
                 if let Some(sender) = pending.remove(&id) {
                     let _ = sender.send(Ok(value));
                 }
-            } else if let Some(method) = value.get("method").and_then(|v| v.as_str()) {
+            } else if let Some(method) = method {
                 // Server notification
                 if method == "textDocument/publishDiagnostics" {
                     let uri = value
@@ -192,6 +215,53 @@ fn spawn_reader(
             }
         }
     });
+}
+
+/// Answers a server-initiated JSON-RPC request. Known methods get a real
+/// result; unknown methods get MethodNotFound so the server never hangs.
+async fn handle_server_request(
+    stdin: &Arc<Mutex<tokio::process::ChildStdin>>,
+    request: &Value,
+    root_uri: &str,
+) {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request
+        .get("method")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let result = match method {
+        "workspace/configuration" => {
+            // One value per requested item; null means "no config" per spec.
+            let count = request
+                .pointer("/params/items")
+                .and_then(|v| v.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            json!(vec![Value::Null; count])
+        }
+        "workspace/workspaceFolders" => {
+            let name = root_uri.rsplit('/').next().unwrap_or("workspace");
+            json!([{ "uri": root_uri, "name": name }])
+        }
+        "client/registerCapability" | "client/unregisterCapability" => Value::Null,
+        _ => {
+            let _ = write_lsp_msg(
+                stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                }),
+            )
+            .await;
+            return;
+        }
+    };
+    let _ = write_lsp_msg(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+    )
+    .await;
 }
 
 // ── Server lifecycle ─────────────────────────────────────────────
@@ -221,13 +291,34 @@ fn detect_language_from_path(file_path: &str) -> Option<String> {
     }
 }
 
-fn path_to_uri(file_path: &str) -> String {
-    // On Unix, absolute paths start with `/` so file:///path is correct.
-    format!("file://{}", file_path)
+fn language_id_for(language: &str) -> &str {
+    match language {
+        "rust" => "rust",
+        "python" => "python",
+        "typescript" => "typescript",
+        "javascript" => "javascript",
+        "go" => "go",
+        _ => language,
+    }
 }
 
-fn uri_to_path(uri: &str) -> &str {
-    uri.strip_prefix("file://").unwrap_or(uri)
+fn path_to_uri(file_path: &str) -> String {
+    // Properly percent-encodes the path (spaces, non-ASCII, ...). Falls back
+    // to the naive form for relative paths Url::from_file_path rejects.
+    match Url::from_file_path(file_path) {
+        Ok(url) => url.to_string(),
+        Err(_) => format!("file://{}", file_path),
+    }
+}
+
+fn uri_to_path(uri: &str) -> String {
+    if let Ok(url) = Url::parse(uri)
+        && url.scheme() == "file"
+        && let Ok(path) = url.to_file_path()
+    {
+        return path.to_string_lossy().to_string();
+    }
+    uri.strip_prefix("file://").unwrap_or(uri).to_string()
 }
 
 async fn start_server(
@@ -267,10 +358,12 @@ async fn start_server(
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to spawn {cmd}: {e}"))?;
 
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("Failed to open stdin for {cmd}"))?;
+    let stdin = Arc::new(Mutex::new(
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Failed to open stdin for {cmd}"))?,
+    ));
     let stdout = child
         .stdout
         .take()
@@ -280,9 +373,15 @@ async fn start_server(
     let (abort_tx, abort_rx) = watch::channel(false);
     let (diagnostics_tx, _diagnostics_rx) = broadcast::channel(256);
 
-    spawn_reader(stdout, shared.clone(), diagnostics_tx.clone(), abort_rx);
-
     let root_uri = path_to_uri(&workspace_root.to_string_lossy());
+    spawn_reader(
+        stdout,
+        stdin.clone(),
+        shared.clone(),
+        diagnostics_tx.clone(),
+        abort_rx,
+        root_uri.clone(),
+    );
 
     // Send initialize request
     let init_params = json!({
@@ -308,11 +407,7 @@ async fn start_server(
         }]
     });
 
-    let stdin = Mutex::new(stdin);
-
-    let init_id = shared.next_id.fetch_add(1, Ordering::SeqCst);
-    let (tx, rx) = oneshot::channel();
-    shared.pending.lock().await.insert(init_id, tx);
+    let (init_id, rx) = shared.register_pending().await;
 
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -333,6 +428,12 @@ async fn start_server(
         if let Some(err) = resp.get("error") {
             let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("init failed");
             return Err(anyhow::anyhow!("LSP initialize error: {msg}"));
+        }
+
+        // Remember server capabilities so later calls can choose between pull
+        // and push diagnostics and know whether codeAction/resolve is needed.
+        if let Some(caps) = resp.get("result").and_then(|r| r.get("capabilities")).cloned() {
+            *shared.capabilities.write().await = caps;
         }
 
         // Send initialized notification
@@ -509,6 +610,175 @@ fn format_symbols(symbols: &Value) -> String {
     out
 }
 
+/// A single LSP TextEdit with UTF-16 positions.
+#[derive(Debug, Clone)]
+struct LspEdit {
+    start_line: u64,
+    start_char: u64,
+    end_line: u64,
+    end_char: u64,
+    new_text: String,
+}
+
+/// LSP positions are UTF-16 code units. Converts a line/character position to
+/// an index into the UTF-16 representation of `text`.
+fn utf16_offset(text: &str, line: u64, character: u64) -> usize {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut idx = 0usize;
+    let mut current_line = 0u64;
+    while idx < units.len() {
+        if current_line == line {
+            return (idx + character as usize).min(units.len());
+        }
+        if units[idx] == b'\n' as u16 {
+            current_line += 1;
+        }
+        idx += 1;
+    }
+    units.len()
+}
+
+/// The (line, character) position of the end of the document.
+fn doc_end_position(text: &str) -> (u64, u64) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return (0, 0);
+    }
+    let mut line = 0u64;
+    let mut last_line_start = 0usize;
+    for (i, &u) in units.iter().enumerate() {
+        if u == b'\n' as u16 {
+            line += 1;
+            last_line_start = i + 1;
+        }
+    }
+    (line, (units.len() - last_line_start) as u64)
+}
+
+/// Applies LSP text edits to `text`. Edits use UTF-16 positions and are applied
+/// from the end of the document backwards so earlier offsets stay valid.
+fn apply_edits(text: &str, edits: &[LspEdit]) -> Result<String> {
+    if edits.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let mut sorted: Vec<&LspEdit> = edits.iter().collect();
+    sorted.sort_by_key(|e| (std::cmp::Reverse(e.start_line), std::cmp::Reverse(e.start_char)));
+
+    let mut prev_start = usize::MAX;
+    for edit in sorted {
+        let start = utf16_offset(text, edit.start_line, edit.start_char);
+        let end = utf16_offset(text, edit.end_line, edit.end_char);
+        if end < start || start > units.len() {
+            return Err(anyhow::anyhow!(
+                "LSP edit out of range: {}:{} -> {}:{}",
+                edit.start_line,
+                edit.start_char,
+                edit.end_line,
+                edit.end_char
+            ));
+        }
+        if end > prev_start {
+            return Err(anyhow::anyhow!(
+                "LSP edits overlap and cannot be applied safely"
+            ));
+        }
+        let replacement: Vec<u16> = edit.new_text.encode_utf16().collect();
+        units.splice(start..end, replacement);
+        prev_start = start;
+    }
+    Ok(String::from_utf16(&units)?)
+}
+
+/// Extracts text edits for `uri` from a WorkspaceEdit (`changes` map or
+/// `documentChanges` entries), pushing them into `out`.
+fn collect_edits(edit: Option<&Value>, uri: &str, out: &mut Vec<LspEdit>) {
+    let Some(edit) = edit else { return };
+    if let Some(changes) = edit.get("changes").and_then(|v| v.as_object()) {
+        for e in changes
+            .get(uri)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(le) = parse_edit(e) {
+                out.push(le);
+            }
+        }
+    }
+    if let Some(doc_changes) = edit.get("documentChanges").and_then(|v| v.as_array()) {
+        for dc in doc_changes {
+            let dc_uri = dc
+                .pointer("/textDocument/uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if dc_uri != uri {
+                continue;
+            }
+            for e in dc
+                .get("edits")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(le) = parse_edit(e) {
+                    out.push(le);
+                }
+            }
+        }
+    }
+}
+
+fn parse_edit(e: &Value) -> Option<LspEdit> {
+    Some(LspEdit {
+        start_line: e.pointer("/range/start/line")?.as_u64()?,
+        start_char: e.pointer("/range/start/character")?.as_u64()?,
+        end_line: e.pointer("/range/end/line")?.as_u64()?,
+        end_char: e.pointer("/range/end/character")?.as_u64()?,
+        new_text: e.get("newText")?.as_str()?.to_string(),
+    })
+}
+
+/// Compact per-line diff in the same "42- old / 43+ new" style as the edit tool.
+fn render_edit_diff(old: &str, new: &str) -> String {
+    let diff = TextDiff::from_lines(old, new);
+    let mut output = String::new();
+    let mut old_line = 1;
+    let mut new_line = 1;
+    for change in diff.iter_all_changes() {
+        let content = change.value().trim();
+        let (prefix, line_num) = match change.tag() {
+            ChangeTag::Delete => {
+                let num = old_line;
+                old_line += 1;
+                if content.is_empty() {
+                    continue;
+                }
+                ("-", num)
+            }
+            ChangeTag::Insert => {
+                let num = new_line;
+                new_line += 1;
+                if content.is_empty() {
+                    continue;
+                }
+                ("+", num)
+            }
+            ChangeTag::Equal => {
+                old_line += 1;
+                new_line += 1;
+                continue;
+            }
+        };
+        output.push_str(&format!("{}{} {}\n", line_num, prefix, content));
+    }
+    if output.is_empty() {
+        String::new()
+    } else {
+        output.trim_end().to_string()
+    }
+}
+
 // ── Tool implementation ──────────────────────────────────────────
 
 pub struct LspTool {
@@ -529,11 +799,13 @@ impl LspTool {
         workspace_root: &Path,
     ) -> Result<Arc<LspServerShared>> {
         let key = (session_id.to_string(), language.to_string());
-        let mut map = self.servers.lock().await;
-
-        // Return existing server
-        if let Some(state) = map.get(&key) {
-            return Ok(state.shared.clone());
+        {
+            // Fast path: an already-running server. Never hold the map lock
+            // across awaits; server startup can take seconds.
+            let map = self.servers.lock().await;
+            if let Some(state) = map.get(&key) {
+                return Ok(state.shared.clone());
+            }
         }
 
         crate::logging::info(&format!(
@@ -541,10 +813,38 @@ impl LspTool {
         ));
 
         let state = start_server(language, workspace_root).await?;
-        let shared = state.shared.clone();
-        map.insert(key, state);
+        let mut map = self.servers.lock().await;
+        // Re-check after the await: a concurrent call may have started one.
+        let shared = match map.get(&key) {
+            Some(existing) => existing.shared.clone(),
+            None => {
+                let shared = state.shared.clone();
+                map.insert(key, state);
+                shared
+            }
+        };
         crate::logging::info(&format!("LSP: {language} server ready for session {session_id}"));
         Ok(shared)
+    }
+
+    /// Clones cheap handles out of the server map so commands can release the
+    /// map lock before doing I/O. Holding the map lock across a 15-30s LSP
+    /// request would block every other session using this shared tool.
+    async fn get_server_handles(
+        &self,
+        session_id: &str,
+        language: &str,
+    ) -> Result<LspServerHandles> {
+        let key = (session_id.to_string(), language.to_string());
+        let map = self.servers.lock().await;
+        let st = map
+            .get(&key)
+            .ok_or_else(|| anyhow::anyhow!("Server not started for {language}"))?;
+        Ok(LspServerHandles {
+            stdin: st.stdin.clone(),
+            shared: st.shared.clone(),
+            diagnostics_tx: st.diagnostics_tx.clone(),
+        })
     }
 
     /// Send a didOpen notification for the given file.
@@ -577,7 +877,7 @@ impl LspTool {
         method: &str,
         params: Option<&Value>,
     ) -> Result<Value> {
-        let (id, rx) = shared.register_pending();
+        let (id, rx) = shared.register_pending().await;
         let req = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -613,48 +913,56 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
+        let handles = self.get_server_handles(session_id, language).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
+        let uri = path_to_uri(file_path);
+        let diagnostics = Self::fetch_diagnostics(&handles, &uri).await?;
+        Ok(ToolOutput::new(format!(
+            "Diagnostics for {}:\n{}",
+            file_path,
+            format_diagnostics(&diagnostics)
+        )))
+    }
 
-        // Lock the map once and get what we need.
-        // tokio::Mutex allows holding the guard across await points.
-        let map = self.servers.lock().await;
-        let st = map
-            .get(&key)
-            .ok_or_else(|| anyhow::anyhow!("Server not started for {language}"))?;
-
-        let mut diagnostics_rx = st.diagnostics_tx.subscribe();
-        // We'll work with &st.stdin while the lock is held.
-        // (All subsequent I/O is through write_lsp_msg which only needs
-        // write + flush on the underlying &mut ChildStdin.)
-
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
+    /// Fetches diagnostics for an already-open file. Uses the pull model
+    /// (textDocument/diagnostic) when the server advertises diagnosticProvider;
+    /// otherwise waits for a publishDiagnostics notification. Pull-only servers
+    /// (pyright, typescript-language-server, ...) never send push diagnostics,
+    /// so the old push-only wait would time out on them.
+    async fn fetch_diagnostics(handles: &LspServerHandles, uri: &str) -> Result<Value> {
+        let supports_pull = {
+            let capabilities = handles.shared.capabilities.read().await;
+            capabilities
+                .get("diagnosticProvider")
+                .map(|v| !v.is_null())
+                .unwrap_or(false)
         };
 
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        if supports_pull {
+            let params = json!({ "textDocument": { "uri": uri } });
+            let result = Self::send_request(
+                &handles.stdin,
+                &handles.shared,
+                "textDocument/diagnostic",
+                Some(&params),
+            )
+            .await?;
+            // DocumentDiagnosticReport: { kind, resultId, items }. An
+            // "unchanged" report has no items; treat it as clean.
+            return Ok(result.get("items").cloned().unwrap_or_else(|| json!([])));
+        }
 
-        let uri = path_to_uri(file_path);
-
-        // Wait for publishDiagnostics notification
+        // Push model: wait for publishDiagnostics for this URI.
+        let mut diagnostics_rx = handles.diagnostics_tx.subscribe();
         let deadline = tokio::time::sleep(LSP_DIAGNOSTICS_TIMEOUT);
         tokio::pin!(deadline);
-
         loop {
             tokio::select! {
                 result = diagnostics_rx.recv() => {
                     match result {
                         Ok(info) => {
                             if info.uri == uri {
-                                let formatted = format_diagnostics(&info.diagnostics);
-                                return Ok(ToolOutput::new(format!(
-                                    "Diagnostics for {}:\n{}",
-                                    file_path, formatted
-                                )));
+                                return Ok(info.diagnostics);
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => {
@@ -665,7 +973,7 @@ impl LspTool {
                 }
                 _ = &mut deadline => {
                     return Err(anyhow::anyhow!(
-                        "Timed out waiting for diagnostics from {language} server ({}s). \
+                        "Timed out waiting for diagnostics from server ({}s). \
                          The server may not support this file, or it may need additional setup.",
                         LSP_DIAGNOSTICS_TIMEOUT.as_secs()
                     ));
@@ -683,20 +991,9 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
-        let map = self.servers.lock().await;
-        let st = map.get(&key).ok_or_else(|| anyhow::anyhow!("Server not started"))?;
+        let handles = self.get_server_handles(session_id, language).await?;
 
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
-        };
-
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
 
         let uri = path_to_uri(file_path);
         let params = json!({
@@ -704,7 +1001,7 @@ impl LspTool {
             "position": { "line": line, "character": character }
         });
 
-        let result = Self::send_request(&st.stdin, &st.shared, "textDocument/definition", Some(&params)).await?;
+        let result = Self::send_request(&handles.stdin, &handles.shared, "textDocument/definition", Some(&params)).await?;
 
         // Result can be a single Location or a Location[] or a LocationLink[]
         let locations = match &result {
@@ -752,20 +1049,9 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
-        let map = self.servers.lock().await;
-        let st = map.get(&key).ok_or_else(|| anyhow::anyhow!("Server not started"))?;
+        let handles = self.get_server_handles(session_id, language).await?;
 
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
-        };
-
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
 
         let uri = path_to_uri(file_path);
         let params = json!({
@@ -773,7 +1059,7 @@ impl LspTool {
             "position": { "line": line, "character": character }
         });
 
-        let result = Self::send_request(&st.stdin, &st.shared, "textDocument/hover", Some(&params)).await?;
+        let result = Self::send_request(&handles.stdin, &handles.shared, "textDocument/hover", Some(&params)).await?;
 
         // Extract hover contents
         let contents = result.get("contents");
@@ -829,20 +1115,9 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
-        let map = self.servers.lock().await;
-        let st = map.get(&key).ok_or_else(|| anyhow::anyhow!("Server not started"))?;
+        let handles = self.get_server_handles(session_id, language).await?;
 
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
-        };
-
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
 
         let uri = path_to_uri(file_path);
         let context = json!({ "includeDeclaration": false });
@@ -852,7 +1127,7 @@ impl LspTool {
             "context": context
         });
 
-        let result = Self::send_request(&st.stdin, &st.shared, "textDocument/references", Some(&params)).await?;
+        let result = Self::send_request(&handles.stdin, &handles.shared, "textDocument/references", Some(&params)).await?;
 
         let locations = match &result {
             Value::Array(arr) => arr.clone(),
@@ -892,20 +1167,9 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
-        let map = self.servers.lock().await;
-        let st = map.get(&key).ok_or_else(|| anyhow::anyhow!("Server not started"))?;
+        let handles = self.get_server_handles(session_id, language).await?;
 
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
-        };
-
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
 
         let uri = path_to_uri(file_path);
         let params = json!({
@@ -914,7 +1178,7 @@ impl LspTool {
             "newName": new_name
         });
 
-        let result = Self::send_request(&st.stdin, &st.shared, "textDocument/rename", Some(&params)).await?;
+        let result = Self::send_request(&handles.stdin, &handles.shared, "textDocument/rename", Some(&params)).await?;
 
         // WorkspaceEdit: { changes: { uri: TextEdit[] }, documentChanges?: ... }
         let mut out = String::new();
@@ -959,27 +1223,16 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
-        let map = self.servers.lock().await;
-        let st = map.get(&key).ok_or_else(|| anyhow::anyhow!("Server not started"))?;
+        let handles = self.get_server_handles(session_id, language).await?;
 
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
-        };
-
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
 
         let uri = path_to_uri(file_path);
         let params = json!({
             "textDocument": { "uri": uri }
         });
 
-        let result = Self::send_request(&st.stdin, &st.shared, "textDocument/documentSymbol", Some(&params)).await?;
+        let result = Self::send_request(&handles.stdin, &handles.shared, "textDocument/documentSymbol", Some(&params)).await?;
 
         let formatted = format_symbols(&result);
 
@@ -998,20 +1251,9 @@ impl LspTool {
         session_id: &str,
         _workspace_root: &Path,
     ) -> Result<ToolOutput> {
-        let key = (session_id.to_string(), language.to_string());
-        let map = self.servers.lock().await;
-        let st = map.get(&key).ok_or_else(|| anyhow::anyhow!("Server not started"))?;
+        let handles = self.get_server_handles(session_id, language).await?;
 
-        let language_id = match language {
-            "rust" => "rust",
-            "python" => "python",
-            "typescript" => "typescript",
-            "javascript" => "javascript",
-            "go" => "go",
-            _ => language,
-        };
-
-        Self::open_file(&st.stdin, file_path, language_id).await?;
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
 
         let uri = path_to_uri(file_path);
         let params = json!({
@@ -1026,7 +1268,7 @@ impl LspTool {
             }
         });
 
-        let result = Self::send_request(&st.stdin, &st.shared, "textDocument/codeAction", Some(&params)).await?;
+        let result = Self::send_request(&handles.stdin, &handles.shared, "textDocument/codeAction", Some(&params)).await?;
 
         let actions = match &result {
             Value::Array(arr) => arr,
@@ -1054,6 +1296,128 @@ impl LspTool {
             out
         )))
     }
+
+    /// Runs a code action (default source.fixAll) for the whole document,
+    /// applies the returned workspace edits, and optionally writes the file.
+    /// Mirrors the fix pipeline: diagnostics -> codeAction -> resolve -> edits.
+    async fn cmd_apply_fix(
+        &self,
+        file_path: &str,
+        kind: &str,
+        write: bool,
+        language: &str,
+        session_id: &str,
+    ) -> Result<ToolOutput> {
+        let handles = self.get_server_handles(session_id, language).await?;
+        let text = tokio::fs::read_to_string(file_path).await?;
+        let uri = path_to_uri(file_path);
+
+        Self::open_file(&handles.stdin, file_path, language_id_for(language)).await?;
+
+        let diagnostics = Self::fetch_diagnostics(&handles, &uri).await?;
+        let diagnostics = match &diagnostics {
+            Value::Array(arr) => arr.clone(),
+            other => vec![other.clone()],
+        };
+
+        let (end_line, end_char) = doc_end_position(&text);
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": end_line, "character": end_char }
+            },
+            "context": { "diagnostics": diagnostics, "only": [kind] }
+        });
+
+        let result = Self::send_request(
+            &handles.stdin,
+            &handles.shared,
+            "textDocument/codeAction",
+            Some(&params),
+        )
+        .await?;
+
+        let actions = match &result {
+            Value::Array(arr) => arr.clone(),
+            Value::Null => Vec::new(),
+            other => vec![other.clone()],
+        };
+        if actions.is_empty() {
+            return Ok(ToolOutput::new(format!(
+                "No '{kind}' code actions returned for {}.",
+                file_path
+            )));
+        }
+
+        // Resolve actions that carry no edit when the server advertises
+        // resolveProvider, exactly like the pull diagnostics capability check.
+        let can_resolve = {
+            let capabilities = handles.shared.capabilities.read().await;
+            matches!(
+                capabilities.get("codeActionProvider"),
+                Some(Value::Object(o))
+                    if o.get("resolveProvider").and_then(|v| v.as_bool()).unwrap_or(false)
+            )
+        };
+
+        let mut edits: Vec<LspEdit> = Vec::new();
+        let mut applied: Vec<String> = Vec::new();
+        for action in &actions {
+            let title = action
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(untitled)")
+                .to_string();
+            let action_kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            // Only apply actions matching the requested kind (or its subtree).
+            if action_kind != kind && !action_kind.starts_with(&format!("{kind}.")) {
+                continue;
+            }
+            if action.get("edit").is_none() && can_resolve {
+                let resolved = Self::send_request(
+                    &handles.stdin,
+                    &handles.shared,
+                    "codeAction/resolve",
+                    Some(action),
+                )
+                .await?;
+                collect_edits(resolved.get("edit"), &uri, &mut edits);
+            } else {
+                collect_edits(action.get("edit"), &uri, &mut edits);
+            }
+            applied.push(title);
+        }
+
+        if edits.is_empty() {
+            return Ok(ToolOutput::new(format!(
+                "Code actions matched but none produced text edits for {}.",
+                file_path
+            )));
+        }
+
+        let new_text = apply_edits(&text, &edits)?;
+        if new_text == text {
+            return Ok(ToolOutput::new(format!(
+                "Applied {} code action(s) to {}, no text changed.",
+                applied.len(),
+                file_path
+            )));
+        }
+
+        if write {
+            tokio::fs::write(file_path, &new_text).await?;
+        }
+
+        let diff = render_edit_diff(&text, &new_text);
+        Ok(ToolOutput::new(format!(
+            "Applied {} code action(s) to {} ({}):\n{}",
+            applied.len(),
+            file_path,
+            if write { "written" } else { "preview" },
+            diff
+        )))
+    }
 }
 
 #[async_trait]
@@ -1074,7 +1438,7 @@ impl Tool for LspTool {
                 "intent": super::intent_schema_property(),
                 "command": {
                     "type": "string",
-                    "enum": ["diagnostics", "goto", "references", "rename", "symbols", "hover", "code_action", "restart"],
+                    "enum": ["diagnostics", "goto", "references", "rename", "symbols", "hover", "code_action", "apply_fix", "restart"],
                     "description": "LSP operation to perform"
                 },
                 "file_path": {
@@ -1100,6 +1464,14 @@ impl Tool for LspTool {
                 "language": {
                     "type": "string",
                     "description": "Force a specific language server: rust, python, typescript, go. Auto-detected from file extension by default."
+                },
+                "kind": {
+                    "type": "string",
+                    "description": "Code action kind for apply_fix. Defaults to source.fixAll."
+                },
+                "write": {
+                    "type": "boolean",
+                    "description": "For apply_fix: write changes back to the file. Defaults to false (preview only)."
                 }
             }
         })
@@ -1213,8 +1585,25 @@ impl Tool for LspTool {
                 self.cmd_code_action(&resolved_str, line, character, &language, &ctx.session_id, &workspace_root)
                     .await
             }
+            "apply_fix" => {
+                let kind = input
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("source.fixAll")
+                    .to_string();
+                let write = input.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.cmd_apply_fix(
+                    &resolved_str,
+                    &kind,
+                    write,
+                    &language,
+                    &ctx.session_id,
+                )
+                .await
+            }
             _ => Err(anyhow::anyhow!(
-                "Unknown LSP command: '{command}'. Supported: diagnostics, goto, hover, references, rename, symbols, code_action, restart"
+                "Unknown LSP command: '{command}'. Supported: diagnostics, goto, hover, references, rename, symbols, code_action, apply_fix, restart"
             )),
         }
     }
@@ -1319,5 +1708,140 @@ mod tests {
         // No markers in /tmp, so it falls back to the parent of the file
         let root = find_workspace_root(Path::new("/tmp/test.rs"), "rust");
         assert_eq!(root, Path::new("/tmp"));
+    }
+
+    #[test]
+    fn test_language_id_for() {
+        assert_eq!(language_id_for("rust"), "rust");
+        assert_eq!(language_id_for("python"), "python");
+        assert_eq!(language_id_for("typescript"), "typescript");
+        assert_eq!(language_id_for("unknown-lang"), "unknown-lang");
+    }
+
+    #[test]
+    fn test_path_to_uri_encodes_spaces() {
+        assert_eq!(
+            path_to_uri("/home/user/my project/main.rs"),
+            "file:///home/user/my%20project/main.rs"
+        );
+        // Relative paths fall back to the naive form instead of failing.
+        assert_eq!(path_to_uri("main.rs"), "file://main.rs");
+    }
+
+    #[test]
+    fn test_uri_to_path_decodes() {
+        assert_eq!(uri_to_path("file:///home/user/my%20project/main.rs"), "/home/user/my project/main.rs");
+        assert_eq!(uri_to_path("/plain/path"), "/plain/path");
+    }
+
+    #[test]
+    fn test_utf16_offset_handles_multibyte() {
+        // "héllo\nworld" — é is one UTF-16 unit, but two UTF-8 bytes.
+        let text = "héllo\nworld";
+        // Index of line 0, character 1 (after 'h') in UTF-16 units.
+        assert_eq!(utf16_offset(text, 0, 0), 0);
+        assert_eq!(utf16_offset(text, 0, 5), 5);
+        assert_eq!(utf16_offset(text, 1, 0), 6); // after the \n
+        assert_eq!(utf16_offset(text, 2, 0), 11); // past EOF clamps
+    }
+
+    #[test]
+    fn test_utf16_offset_emoji() {
+        // An emoji is a surrogate pair: 2 UTF-16 units, 4 UTF-8 bytes.
+        let text = "a😀b";
+        assert_eq!(utf16_offset(text, 0, 0), 0);
+        assert_eq!(utf16_offset(text, 0, 1), 1); // after 'a'
+        assert_eq!(utf16_offset(text, 0, 3), 3); // after the pair
+        assert_eq!(utf16_offset(text, 0, 4), 4); // after 'b'
+    }
+
+    #[test]
+    fn test_doc_end_position() {
+        assert_eq!(doc_end_position(""), (0, 0));
+        assert_eq!(doc_end_position("line1"), (0, 5));
+        assert_eq!(doc_end_position("line1\nline2"), (1, 5));
+        assert_eq!(doc_end_position("line1\n"), (1, 0));
+    }
+
+    #[test]
+    fn test_apply_edits_basic() {
+        let text = "let x = 1;\nlet y = 2;\n";
+        // Rename x -> renamed_x on line 0.
+        let edits = vec![LspEdit {
+            start_line: 0,
+            start_char: 4,
+            end_line: 0,
+            end_char: 5,
+            new_text: "renamed_x".to_string(),
+        }];
+        assert_eq!(apply_edits(text, &edits).unwrap(), "let renamed_x = 1;\nlet y = 2;\n");
+    }
+
+    #[test]
+    fn test_apply_edits_multiple_reverse_order() {
+        let text = "foo\nbar\nbaz\n";
+        let edits = vec![
+            LspEdit { start_line: 0, start_char: 0, end_line: 0, end_char: 3, new_text: "FOO".to_string() },
+            LspEdit { start_line: 2, start_char: 0, end_line: 2, end_char: 3, new_text: "BAZ".to_string() },
+        ];
+        assert_eq!(apply_edits(text, &edits).unwrap(), "FOO\nbar\nBAZ\n");
+    }
+
+    #[test]
+    fn test_apply_edits_rejects_overlap() {
+        let text = "hello world\n";
+        let edits = vec![
+            LspEdit { start_line: 0, start_char: 0, end_line: 0, end_char: 5, new_text: "hi".to_string() },
+            LspEdit { start_line: 0, start_char: 3, end_line: 0, end_char: 8, new_text: "x".to_string() },
+        ];
+        assert!(apply_edits(text, &edits).is_err());
+    }
+
+    #[test]
+    fn test_collect_edits_changes_map() {
+        let uri = "file:///main.rs";
+        let edit = json!({
+            "changes": {
+                uri: [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                    "newText": "X"
+                }],
+                "file:///other.rs": [{
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
+                    "newText": "Y"
+                }]
+            }
+        });
+        let mut out = Vec::new();
+        collect_edits(Some(&edit), uri, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].new_text, "X");
+    }
+
+    #[test]
+    fn test_collect_edits_document_changes() {
+        let uri = "file:///main.rs";
+        let edit = json!({
+            "documentChanges": [{
+                "textDocument": { "uri": uri, "version": 1 },
+                "edits": [{
+                    "range": { "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 4 } },
+                    "newText": "replaced"
+                }]
+            }]
+        });
+        let mut out = Vec::new();
+        collect_edits(Some(&edit), uri, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].start_line, 3);
+        assert_eq!(out[0].new_text, "replaced");
+    }
+
+    #[test]
+    fn test_render_edit_diff_style() {
+        let diff = render_edit_diff("old line\nkeep\n", "new line\nkeep\n");
+        assert!(diff.contains("1- old line"));
+        assert!(diff.contains("1+ new line"));
+        assert!(!diff.contains("keep"));
     }
 }
