@@ -30,6 +30,7 @@ mod multiedit;
 mod open;
 mod patch;
 mod read;
+mod review;
 pub mod selfdev;
 pub(crate) mod serde_coerce;
 mod session_search;
@@ -320,6 +321,11 @@ impl Registry {
             &mut tools_map,
             "github",
             github::GithubTool::new(),
+        );
+        Self::insert_tool(
+            &mut tools_map,
+            "review",
+            review::ReviewTool::new(),
         );
         Self::insert_tool(
             &mut tools_map,

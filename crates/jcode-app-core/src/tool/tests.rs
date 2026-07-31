@@ -1027,3 +1027,35 @@ async fn test_github_tool_offline_paths_through_registry() {
         crate::env::remove_var("JCODE_HOME");
     }
 }
+
+#[tokio::test]
+async fn test_review_tool_registered_through_registry() {
+    let _guard = crate::storage::lock_test_env();
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let prev_home = std::env::var_os("JCODE_HOME");
+    crate::env::set_var("JCODE_HOME", temp.path());
+
+    let provider: Arc<dyn Provider> = Arc::new(MockProvider);
+    let registry = Registry::new(provider).await;
+    assert!(
+        registry.tool_names().await.iter().any(|n| n == "review"),
+        "registry exposes the review tool"
+    );
+
+    // Schema advertises the focus parameter used to scope a review.
+    let defs = registry.definitions(None).await;
+    let def = defs
+        .iter()
+        .find(|d| d.name == "review")
+        .expect("review definition present");
+    let schema = def.input_schema.as_object().expect("object schema");
+    assert!(schema.contains_key("properties"), "schema has properties");
+    let props = schema["properties"].as_object().expect("properties object");
+    assert!(props.contains_key("focus"), "schema advertises focus");
+
+    if let Some(prev) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}
