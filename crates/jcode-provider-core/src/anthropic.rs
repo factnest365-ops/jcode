@@ -68,7 +68,8 @@ pub fn anthropic_context_mode(model: &str) -> AnthropicContextMode {
     // Native 1M (default, no opt-in): Opus 4.8 and 4.7, Sonnet 5, Fable 5.
     // Sonnet 5 supports the 1M window by default (1M is both the default and
     // the maximum; there is no smaller context variant).
-    if base.starts_with("claude-opus-4-8")
+    if base.starts_with("claude-opus-5")
+        || base.starts_with("claude-opus-4-8")
         || base.starts_with("claude-opus-4.8")
         || base.starts_with("claude-opus-4-7")
         || base.starts_with("claude-opus-4.7")

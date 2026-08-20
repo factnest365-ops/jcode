@@ -185,6 +185,7 @@ pub fn provider_for_model(model: &str) -> Option<&'static str> {
 /// covered, while unknown/future Claude ids fall through to the dynamic cache.
 fn base_is_known_claude_model(base: &str) -> bool {
     const KNOWN_CLAUDE_PREFIXES: &[&str] = &[
+        "claude-opus-5",
         "claude-opus-4-8",
         "claude-opus-4.8",
         "claude-opus-4-7",
@@ -246,6 +247,12 @@ pub fn context_limit_for_model_with_provider_and_cache(
         return Some(limit);
     }
 
+    // Small GPT-5 variants (mini/nano) have a smaller 128K window regardless
+    // of the 5.4 family. Check before the broad gpt-5.4 -> 1M rule.
+    if model.starts_with("gpt-5") && (model.contains("-mini") || model.contains("-nano")) {
+        return Some(128_000);
+    }
+
     // Spark variant has a smaller context window than the full codex model.
     if model.starts_with("gpt-5.3-codex-spark") {
         return Some(128_000);
@@ -301,9 +308,20 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
 
     // --- Z.AI GLM family ---
     if m.contains("glm") {
-        // GLM-5.2: first GLM with a truly usable 1M-token context window.
+        // GLM-5.2 paid routes are 1M, but the :free route is 256K. The free
+        // variant is distinguished by the ":free" suffix on OpenRouter and
+        // "-free" on opencode zen. Return the paid value here; the free
+        // suffix is handled by the explicit :free/-free branch below.
+        if (m.contains("glm-5.2") || m.contains("glm-52") || m.contains("glm-5p2"))
+            && !m.contains(":free")
+            && !m.ends_with("-free")
+            && !m.contains("-free:")
+        {
+            return Some(1_048_576);
+        }
         if m.contains("glm-5.2") || m.contains("glm-52") || m.contains("glm-5p2") {
-            return Some(1_000_000);
+            // GLM-5.2 :free / -free is 256K on both OpenRouter and zen.
+            return Some(262_144);
         }
         // GLM-5 / GLM-5.1 and GLM-4.6 / GLM-4.7: 200K context.
         if m.contains("glm-5")
@@ -315,7 +333,7 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
             || m.contains("glm-46")
             || m.contains("glm-4p6")
         {
-            return Some(200_000);
+            return Some(204_800);
         }
         // GLM-4.5 and earlier GLM-4: 128K context.
         if m.contains("glm-4") {
@@ -323,9 +341,10 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
         }
     }
 
-    // --- DeepSeek (check V4 before V3 so the more specific match wins) ---
+    // --- DeepSeek V4 family: both pro and flash are 1M per OpenRouter
+    // catalog (flash was previously mis-classified at 256K).
     if m.contains("deepseek-v4") {
-        return Some(1_000_000);
+        return Some(1_048_576);
     }
     if m.contains("deepseek-v3.2") || m.contains("deepseek-v3p2") || m.contains("deepseek-v3-2") {
         return Some(163_840);
@@ -388,9 +407,51 @@ pub fn open_weight_family_context_limit(model: &str) -> Option<usize> {
         return Some(256_000);
     }
 
+    // --- xAI Grok 4.x and build probes (zen-only): 256K context ---
+    if m.contains("grok-4") || m.contains("grok-build") {
+        return Some(262_144);
+    }
+
     // --- Perplexity Sonar: 128K context ---
     if m.contains("sonar") {
         return Some(128_000);
+    }
+
+    // --- Muse Spark family (Meta, served via zen / OR): 512K context ---
+    // Vendor + OpenRouter both advertise 1M for muse-spark-1.2 / 1.1.
+    if m.contains("muse-spark") {
+        return Some(1_048_576);
+    }
+    if m.contains("big-pickle") {
+        return Some(1_048_576);
+    }
+
+    // --- NVIDIA Nemotron 3 Ultra / Lightning: 1M context; Nano: 256K/128K ---
+    if m.contains("nemotron-3-ultra") || m.contains("nemotron-3.5-lightning") {
+        return Some(1_000_000);
+    }
+    if m.contains("nemotron-3-nano") {
+        return Some(262_144);
+    }
+    if m.contains("nemotron-nano") {
+        return Some(131_072);
+    }
+    if m.contains("nemotron") {
+        // Nemotron 3 Super and generic nemotron: 262K
+        return Some(262_144);
+    }
+
+    // --- Tencent Hy3: 262K per OpenRouter (hy3, hy3-preview) ---
+    if m.contains("hy3") {
+        return Some(262_144);
+    }
+
+    // --- Poolside Laguna family: 262K for free, ~1M for paid ---
+    if m.contains("laguna") {
+        if m.contains(":free") || m.ends_with("-free") || m.contains("-free:") {
+            return Some(262_144);
+        }
+        return Some(1_048_576);
     }
 
     None
