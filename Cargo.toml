@@ -290,6 +290,18 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 0
 
+# objc2 0.4 (via winit 0.29) runs debug-only Objective-C signature verification
+# that misfires on macOS arm64 for NSFastEnumeration (`countByEnumerating...`
+# encodes its NSUInteger return as 'Q', objc2 expects 'q'), panicking the app
+# while winit enumerates NSScreens before the window ever opens. The check only
+# exists in debug builds, so disabling debug assertions for that crate keeps the
+# dev build runnable.
+[profile.dev.package.objc2]
+debug-assertions = false
+
+[profile.test.package.objc2]
+debug-assertions = false
+
 # Keep the idle-animation math kernels fully optimized even in debug-style
 # builds. This crate is pure, dependency-free numeric code (the trig-heavy 3D
 # samplers that otherwise dominate idle CPU). Pinning it to opt-level = 3 here
