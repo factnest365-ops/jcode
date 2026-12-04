@@ -1880,25 +1880,31 @@ impl DesktopHostRendererState {
         }
 
         let started_at = Instant::now();
+        let initialize = move || {
+            startup_trace.mark("canvas init started");
+            let canvas = pollster::block_on(Canvas::new(window, startup_trace))
+                .map_err(|error| format!("{error:#}"));
+            let result = DesktopCanvasInitResult {
+                canvas,
+                elapsed: started_at.elapsed(),
+            };
+            if event_loop_proxy
+                .send_event(DesktopUserEvent::CanvasReady(Box::new(result)))
+                .is_err()
+            {
+                desktop_log::warn(format_args!(
+                    "jcode-desktop: failed to deliver async canvas initialization result"
+                ));
+            }
+        };
+        // Metal surfaces must be created on the main/UI thread; wgpu-hal's metal
+        // backend panics if the surface is created from a worker thread.
+        #[cfg(target_os = "macos")]
+        initialize();
+        #[cfg(not(target_os = "macos"))]
         std::thread::Builder::new()
             .name("jcode-desktop-gpu-init".to_string())
-            .spawn(move || {
-                startup_trace.mark("canvas init started");
-                let canvas = pollster::block_on(Canvas::new(window, startup_trace))
-                    .map_err(|error| format!("{error:#}"));
-                let result = DesktopCanvasInitResult {
-                    canvas,
-                    elapsed: started_at.elapsed(),
-                };
-                if event_loop_proxy
-                    .send_event(DesktopUserEvent::CanvasReady(Box::new(result)))
-                    .is_err()
-                {
-                    desktop_log::warn(format_args!(
-                        "jcode-desktop: failed to deliver async canvas initialization result"
-                    ));
-                }
-            })
+            .spawn(initialize)
             .context("failed to spawn desktop GPU initialization thread")?;
         *self = Self::GpuInitializing {
             _started_at: started_at,
